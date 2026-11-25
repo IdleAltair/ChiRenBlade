@@ -33,7 +33,7 @@ do
 end
 
 local MOD = "ChiRenBlade"
-local VERSION = "1.1"
+local VERSION = "1.1.1"
 
 local DEFAULTS = {
     Charges = 6,
@@ -183,18 +183,17 @@ function STABILITY.TryRegisterHook(path, callback)
         return false, "hook unavailable (retry deferred or limit reached): " .. path
     end
     local callbackFailures = 0
+    local function handleResult(ok, ...)
+        if ok then return ... end
+        callbackFailures = callbackFailures + 1
+        logError("hook callback " .. path .. ": " .. tostring((...)))
+        if callbackFailures == 3 then
+            logError("hook callback disabled after 3 failures: " .. path)
+        end
+    end
     local ok, result = pcall(RegisterHook, path, function(...)
         if callbackFailures >= 3 then return end
-        local result = table.pack(pcall(callback, ...))
-        if not result[1] then
-            callbackFailures = callbackFailures + 1
-            logError("hook callback " .. path .. ": " .. tostring(result[2]))
-            if callbackFailures == 3 then
-                logError("hook callback disabled after 3 failures: " .. path)
-            end
-            return
-        end
-        return table.unpack(result, 2, result.n)
+        return handleResult(pcall(callback, ...))
     end)
     if ok then
         STABILITY.hookFailures[path] = nil
@@ -221,13 +220,19 @@ function STABILITY.After(delay, callback)
         local ok, err = pcall(callback)
         if not ok then logError("delayed callback: " .. tostring(err)) end
     end
+    local ok, result
     if type(ExecuteInGameThreadWithDelay) == "function" then
-        return safe(ExecuteInGameThreadWithDelay, delay, run)
+        ok, result = pcall(ExecuteInGameThreadWithDelay, delay, run)
+    else
+        ok, result = pcall(ExecuteWithDelay, delay, function()
+            safe(ExecuteInGameThread, run)
+        end)
     end
-    -- Older builds keep the original route; this is not a guarantee against runtime races.
-    return safe(ExecuteWithDelay, delay, function()
-        safe(ExecuteInGameThread, run)
-    end)
+    if not ok then
+        logError(result)
+        return nil, false
+    end
+    return result, true
 end
 
 local function valid(object)
@@ -418,18 +423,35 @@ local function FindCDO(classObject)
     return nil
 end
 
-local function GetPlayerPawn()
-    -- The bundled helper scans PlayerController objects on each call. Cache the controller
-    -- briefly, but always read its current Pawn so replacement pawns remain visible.
-    local now = os.clock()
-    local controller = STABILITY.controller
-    if not valid(controller) or now >= (STABILITY.controllerRefreshAt or 0) then
-        if now < (STABILITY.controllerLookupAt or 0) then return nil end
-        STABILITY.controllerLookupAt = now + 1.0
-        controller = safe(UEHelpers.GetPlayerController)
-        STABILITY.controller = valid(controller) and controller or nil
-        STABILITY.controllerRefreshAt = now + 1.0
+function STABILITY.GetLocalPlayerController()
+    -- Resolve controller 0 in the current game instance so a previous world's controller
+    -- is not selected while it still exists. Keep the bundled helper for older runtimes.
+    if type(UEHelpers.GetGameInstance) == "function" then
+        local instance = safe(UEHelpers.GetGameInstance)
+        if valid(instance) then
+            local library = STABILITY.gameplayStatics
+            if not valid(library) then
+                library = safe(StaticFindObject, "/Script/Engine.Default__GameplayStatics")
+                STABILITY.gameplayStatics = library
+            end
+            if valid(library) then
+                local ok, controller = pcall(function() return library:GetPlayerController(instance, 0) end)
+                if ok then return controller end
+            end
+        end
     end
+    return safe(UEHelpers.GetPlayerController)
+end
+
+local function GetPlayerPawn()
+    -- Refresh the controller periodically in case travel replaces it before the old one
+    -- becomes invalid. Always read the current Pawn to see a respawn on the same controller.
+    local now = os.clock()
+    if now >= (STABILITY.controllerLookupAt or 0) then
+        STABILITY.controllerLookupAt = now + 1.0
+        STABILITY.controller = STABILITY.GetLocalPlayerController()
+    end
+    local controller = STABILITY.controller
     if not valid(controller) then return nil end
     local pawn = safe(function() return controller.Pawn end)
     if not valid(pawn) then return nil end
@@ -438,8 +460,8 @@ end
 
 -- Compare the freshly obtained pawn first. Delayed work must not write into a replacement
 -- pawn after death/loading. Keep both address and full name to reduce address-reuse risk.
-function STABILITY.PlayerKey()
-    local pawn = GetPlayerPawn()
+function STABILITY.PlayerKey(pawn)
+    pawn = pawn or GetPlayerPawn()
     if not valid(pawn) then return nil end
     local address = safe(function() return pawn:GetAddress() end)
     local name = FullName(pawn)
@@ -1387,7 +1409,7 @@ local CLASH_SLOWMO = {
 }
 
 function CLASH_SLOWMO.getWorldSettings()
-    local controller = safe(UEHelpers.GetPlayerController)
+    local controller = STABILITY.GetLocalPlayerController()
     if not valid(controller) then return nil end
     local world = safe(function() return controller:GetWorld() end)
     if not valid(world) then return nil end
@@ -1408,6 +1430,7 @@ end
 function CLASH_SLOWMO.restore()
     CLASH_SLOWMO.active = false
     CLASH_SLOWMO.rushing = false
+    CLASH_SLOWMO.step = nil
     -- Restore only the world captured at start, even if the controller now belongs to a new map.
     local ws = CLASH_SLOWMO.worldSettings
     local cur = valid(ws) and readNumber(ws, "DemoPlayTimeDilation") or nil
@@ -1429,18 +1452,18 @@ function CLASH_SLOWMO.restore()
 end
 
 function CLASH_SLOWMO.frameStep()
-    if not CLASH_SLOWMO.active then return false end
+    if not CLASH_SLOWMO.active then return end
     local ws = CLASH_SLOWMO.getWorldSettings()
     if CLASH_SLOWMO.keyOf(ws) ~= CLASH_SLOWMO.worldId or not valid(CLASH_SLOWMO.worldSettings) then
         CLASH_SLOWMO.restore()
-        return false
+        return
     end
     local cur = readNumber(ws, "DemoPlayTimeDilation")
     local speed = CLASH_SLOWMO.speed or Settings.ClashSlowmoSpeed
     -- Another writer takes ownership immediately; never fight it every 16 ms.
     if not STABILITY.IsFiniteNumber(cur) or math.abs(cur - speed) > 0.001 then
         CLASH_SLOWMO.restore()
-        return false
+        return
     end
     if os.clock() >= CLASH_SLOWMO.endsAt then
         -- Slow-motion is over: optionally hand over to a short "rush" so the hit reads as
@@ -1454,13 +1477,30 @@ function CLASH_SLOWMO.frameStep()
             if ok and CLASH_SLOWMO.speed == Settings.SlowmoRushSpeed then
                 CLASH_SLOWMO.rushing = true
                 CLASH_SLOWMO.endsAt = os.clock() + Settings.SlowmoRushSeconds
-                return false
+                return
             end
         end
         CLASH_SLOWMO.restore()
-        return false
     end
-    return false
+end
+
+function CLASH_SLOWMO.startTimer()
+    if CLASH_SLOWMO.step then return end
+    local function step()
+        -- A delayed callback from a restored world may arrive after another slowmo starts.
+        if CLASH_SLOWMO.step ~= step then return end
+        local ok, err = pcall(CLASH_SLOWMO.frameStep)
+        if not ok then
+            logError("slowmo step: " .. tostring(err))
+            CLASH_SLOWMO.restore()
+        elseif CLASH_SLOWMO.step == step then
+            local _, scheduled = STABILITY.After(16, step)
+            if not scheduled then CLASH_SLOWMO.restore() end
+        end
+    end
+    CLASH_SLOWMO.step = step
+    local _, scheduled = STABILITY.After(16, step)
+    if not scheduled then CLASH_SLOWMO.restore() end
 end
 
 function CLASH_SLOWMO.start(enabled, speed, seconds)
@@ -1503,6 +1543,8 @@ function CLASH_SLOWMO.start(enabled, speed, seconds)
     CLASH_SLOWMO.originalSpeed = original
     CLASH_SLOWMO.speed = speed
     CLASH_SLOWMO.endsAt = os.clock() + seconds
+    CLASH_SLOWMO.startTimer()
+    if not CLASH_SLOWMO.active then return end
     if CLASH_SLOWMO.logs < 12 then
         CLASH_SLOWMO.logs = CLASH_SLOWMO.logs + 1
         LogEvent("clash slowmo: %.2f x %.2f s", speed, seconds)
@@ -2031,9 +2073,17 @@ local function HookHeavy(name)
     -- B/BBB keep their event graph on a parent class, so a missing K2_ActivateAbility on the child is
     -- expected and resolved by the parent fallback below; only a failed fallback is a real error.
     local isParentFallback = name == "GA_Hun_ChiRen_B_C" or name == "GA_Hun_ChiRen_BBB_C"
-    local objects = safe(FindAllOf, name)
-    if not objects or #objects == 0 then return end
-    local classPath = classPathOf(objects[1])
+    -- We only use one instance to find its class and the inherited event graph.
+    local found, object
+    if type(FindFirstOf) == "function" then
+        found, object = pcall(FindFirstOf, name)
+    end
+    if not found then
+        local objects = safe(FindAllOf, name)
+        object = objects and objects[1]
+    end
+    if not valid(object) then return end
+    local classPath = classPathOf(object)
     if not classPath then return end
     local anyOk = false
     local ok, err = STABILITY.TryRegisterHook(classPath .. ":K2_ActivateAbility", function(context)
@@ -2049,7 +2099,7 @@ local function HookHeavy(name)
             logError("heavy hook " .. name .. ": " .. tostring(err))
         end
         if isParentFallback then
-            local classObj = safe(function() return objects[1]:GetClass() end)
+            local classObj = safe(function() return object:GetClass() end)
             local parent = valid(classObj) and readField(classObj, "SuperStruct") or nil
             if valid(parent) then
                 local parentPath = safe(function()
@@ -2134,6 +2184,16 @@ local function HookHeavy(name)
     end
 end
 
+function STABILITY.DiscoverHeavySkills(resumed)
+    local complete = true
+    for _, name in ipairs(HEAVY_CLASSES) do
+        if resumed and not hookedHeavy[name] then STABILITY.discovery["heavy:" .. name] = nil end
+        HookHeavy(name)
+        if not hookedHeavy[name] then complete = false end
+    end
+    STABILITY.heavyDiscoveryComplete = complete
+end
+
 
 ---------------------------------------------------------------------------------------------------------------------
 -- Block-parry perfect window
@@ -2174,11 +2234,48 @@ local CLASH_FRAME_RATE = 30
 local CHIREN_WEAPON_PATH =
     "/PBZCombatAsset/ActorData/Players/Hun/Weapon/Long/Weapon_Hun_ChiRen.Weapon_Hun_ChiRen"
 local CHIREN_EQUIP_TAG = "Weapon.Type.LongBlade.ChiRen"
+local CHIREN_EQUIP_QUERY = { TagName = FName(CHIREN_EQUIP_TAG, EFindName.FNAME_Add) }
 
 local clashWindowHooked = false
 local clashWindowRecords = {}
 local clashWindowLogs = 0
 local chirenWeaponAsset = nil
+
+local function FindChiRenWeaponAsset()
+    if not valid(chirenWeaponAsset) then
+        local now = os.clock()
+        if now < (STABILITY.chirenAssetLookupAt or 0) then return nil end
+        STABILITY.chirenAssetLookupAt = now + 3.0
+        chirenWeaponAsset = safe(StaticFindObject, CHIREN_WEAPON_PATH)
+    end
+    return valid(chirenWeaponAsset) and chirenWeaponAsset or nil
+end
+
+-- RuntimeWeaponData contains the weapons in both slots, even while their equip tags are inactive.
+local function ChiRenInWeaponSlots(pawn)
+    local ok, equipped = pcall(function()
+        local component = pawn["Character Weapons Component"]
+        if not valid(component) then return nil end
+        local found, readConfig, incomplete = false, false, false
+        component.RuntimeWeaponData:ForEach(function(_, slotRef)
+            slotRef:get().Weapons:ForEach(function(_, weaponRef)
+                local config = weaponRef:get().WeaponConfig
+                local path = valid(config) and config:GetFullName():match("^%S+%s+(.+)$") or nil
+                if path == nil then
+                    incomplete = true
+                    return
+                end
+                readConfig = true
+                found = path == CHIREN_WEAPON_PATH
+                return found
+            end)
+            return found
+        end)
+        if found then return true end
+        if readConfig and not incomplete then return false end
+    end)
+    if ok then return equipped end
+end
 
 -- The ChiRen switch attack is GA_Hun_ChiRen_SWT_C (confirmed by the activation sequence: a weapon
 -- swap fires it alone). Its single attack box already allows deflect, but Branch=None and a 0.100 s
@@ -2200,19 +2297,19 @@ local SWITCH_DEFLECT = {
     broken = false, logs = 0, frameClass = nil, serial = 0,
 }
 
--- nil = unknown: the weapon asset or its tag table is not loaded yet.
-local function ChiRenEquipped(ability)
-    if not valid(chirenWeaponAsset) then
-        chirenWeaponAsset = safe(StaticFindObject, CHIREN_WEAPON_PATH)
-    end
-    if not valid(chirenWeaponAsset) then return nil end
-    local asc = safe(function() return ability:GetAbilitySystemComponentFromActorInfo() end)
+-- The ASC already has the tag used by the tornado HUD. Keep the asset route for runtimes
+-- where GetGameplayTagCount cannot read it. Nil means the equipment state is unknown.
+local function ChiRenEquipped(asc)
     if not valid(asc) then return nil end
-    local tags = readField(chirenWeaponAsset, "Weapon Equip Tags")
-    if tags == nil then return nil end
+    local ok, count = pcall(function() return asc:GetGameplayTagCount(CHIREN_EQUIP_QUERY) end)
+    if ok and STABILITY.IsFiniteNumber(count) then return count > 0 end
+    local asset = FindChiRenWeaponAsset()
+    if not asset then return nil end
+    local equipTags = readField(asset, "Weapon Equip Tags")
+    if equipTags == nil then return nil end
     local found, active = false, false
-    safe(function()
-        tags.GameplayTags:ForEach(function(_, ref)
+    local read = pcall(function()
+        equipTags.GameplayTags:ForEach(function(_, ref)
             local tag = ref:get()
             local text = safe(function() return tag.TagName:ToString() end)
             if text == CHIREN_EQUIP_TAG then
@@ -2221,7 +2318,7 @@ local function ChiRenEquipped(ability)
             end
         end)
     end)
-    if not found then return nil end
+    if not read or not found then return nil end
     return active
 end
 
@@ -2242,7 +2339,6 @@ local SWITCH_KEEP = {
     increase = nil,
     lastTier = nil,
     lastTickAt = 0,
-    wasEquipped = nil,
     snap = nil,
     frozen = nil,
     backAt = 0,
@@ -2298,12 +2394,8 @@ end
 
 -- The ChiRen switch attack fires when swapping BACK to ChiRen; the clear happened earlier when
 -- swapping away, so this only marks the return. The sampler overwrites the frozen snapshot.
-local function KeepBack(context)
+local function KeepBack()
     if not Settings.SwitchKeepStacks then return end
-    local ability = Unwrap(context)
-    if not valid(ability) then return end
-    local className = safe(function() return ability:GetClass():GetFName():ToString() end)
-    if className ~= SWITCH_BLOCK.ability then return end
     local st = SWITCH_KEEP
     st.backAt = os.clock()
     -- A fast swap-away-and-back can skip the sampler's frozen edge entirely (it runs on a 1 s tick),
@@ -2324,15 +2416,22 @@ end
 -- and burning remainder; once the weapon swaps away the snapshot is frozen. On swapping back the
 -- frozen state is overwritten onto the player: tiers via the native tier-up effect, fire via TryFire
 -- with the remembered remainder.
-local function KeepTick()
+local function KeepTick(pawn, asc, equipped)
     local st = SWITCH_KEEP
-    if not Settings.SwitchKeepStacks then return end
     local now = os.clock()
     if now - st.lastTickAt < 1.0 then return end
     st.lastTickAt = now
-    local pawn = GetPlayerPawn()
-    if not valid(pawn) then return end
-    local asc = readField(pawn, "AbilitySystemComponent")
+    if equipped == false and st.snap and st.snap.tier > 0
+        and (st.frozen == nil or st.frozen.tier < st.snap.tier) then
+        -- Keep a copy so the first sample on returning cannot overwrite the saved tier.
+        st.frozen = { tier = st.snap.tier, fire = st.snap.fire, at = st.snap.at }
+        if st.logs < 20 then
+            st.logs = st.logs + 1
+            LogEvent("switch keep: frozen tier=%d fire=%d", st.frozen.tier, st.frozen.fire)
+        end
+    end
+    local returning = st.backAt ~= 0 and now - st.backAt <= 3.0
+    if equipped ~= true and not returning then return end
     if not valid(asc) then return end
     local tier = KeepTier(asc)
     if tier == nil then return end
@@ -2343,36 +2442,8 @@ local function KeepTick()
         end
         st.lastTier = tier
     end
-    local equipped = nil
-    if not valid(chirenWeaponAsset) then
-        chirenWeaponAsset = safe(StaticFindObject, CHIREN_WEAPON_PATH)
-    end
-    if valid(chirenWeaponAsset) then
-        local equipTags = readField(chirenWeaponAsset, "Weapon Equip Tags")
-        -- During a world swap the cached weapon asset can stay valid while its GameplayTags container
-        -- turns into a TrivialObject; skip silently rather than log a transient ForEach error.
-        local tags = nil
-        if equipTags ~= nil then
-            local okTags, container = pcall(function() return equipTags.GameplayTags end)
-            if okTags then tags = container end
-        end
-        if valid(tags) then
-            local found, active = false, false
-            safe(function()
-                tags:ForEach(function(_, ref)
-                    local tag = ref:get()
-                    local text = safe(function() return tag.TagName:ToString() end)
-                    if text == CHIREN_EQUIP_TAG then
-                        found = true
-                        active = asc:HasMatchingGameplayTag(tag) == true
-                    end
-                end)
-            end)
-            if found then equipped = active end
-        end
-    end
-    local fire = KeepFire(asc)
     if equipped == true then
+        local fire = KeepFire(asc)
         if tier > 0 then
             st.snap = {
                 tier = tier,
@@ -2384,26 +2455,14 @@ local function KeepTick()
             -- freezes the stale high tier and refills the meter from nothing on the way back.
             -- Skip this inside the swap-back window: the 0 there is the swap reset, not a whirlwind
             -- spend, and zeroing the snapshot would erase the tier the restore is about to refill.
-            if st.backAt == 0 or now - st.backAt > 3.0 then
+            if not returning then
                 st.snap.tier = 0
                 if fire ~= nil then st.snap.fire = fire end
                 st.snap.at = now
             end
         end
-    elseif equipped == false and st.snap and st.snap.tier > 0
-        and (st.frozen == nil or st.frozen.tier < st.snap.tier) then
-        -- Copy, not alias: the equipped branch above syncs snap.tier in place, which would
-        -- otherwise zero the frozen value on the way back before it gets restored. Not gated on
-        -- wasEquipped: a fast swap can skip the true->false edge, so freeze whenever ChiRen is away
-        -- and the snapshot still holds a real tier.
-        st.frozen = { tier = st.snap.tier, fire = st.snap.fire, at = st.snap.at }
-        if st.logs < 20 then
-            st.logs = st.logs + 1
-            LogEvent("switch keep: frozen tier=%d fire=%d", st.frozen.tier, st.frozen.fire)
-        end
     end
-    st.wasEquipped = equipped
-    if st.backAt == 0 or now - st.backAt > 3.0 then return end
+    if not returning then return end
     local snap = st.frozen
     if snap == nil or now - snap.at > 60.0 then
         st.frozen = nil
@@ -2472,12 +2531,8 @@ end
 
 -- Rides the same ability-base hook as the clash window so no second base hook is installed, and
 -- writes in the same pre-ActivateAbility slot that made the clash window land before bAutoPlay.
-local function TuneSwitchAttack(context)
+local function TuneSwitchAttack(ability)
     if not Settings.SwitchAttackBlock then return end
-    local ability = Unwrap(context)
-    if not valid(ability) then return end
-    local className = safe(function() return ability:GetClass():GetFName():ToString() end)
-    if className ~= SWITCH_BLOCK.ability then return end
     local timeline = readField(ability, "Main")
     if not valid(timeline) then return end
     local row, box, count = nil, nil, 0
@@ -2541,12 +2596,8 @@ end
 -- Idempotent: finds our GUID-marked row and only retimes it, else constructs and appends one. Runs
 -- in the same pre-ActivateAbility slot as the clash window, before the timeline autoplays. Any
 -- self-check mismatch disables injection for the session rather than leaving a half-built row.
-function SWITCH_DEFLECT.inject(context)
+function SWITCH_DEFLECT.inject(ability)
     if not Settings.SwitchDeflectInject or SWITCH_DEFLECT.broken then return end
-    local ability = Unwrap(context)
-    if not valid(ability) then return end
-    local className = safe(function() return ability:GetClass():GetFName():ToString() end)
-    if className ~= SWITCH_BLOCK.ability then return end
     local timeline = readField(ability, "Main")
     if not valid(timeline) then
         if SWITCH_DEFLECT.logs < 12 then
@@ -3164,15 +3215,25 @@ function SpawnSwitchGpTornado()
     end
 end
 
+local function AbilityClassName(ability)
+    return ability:GetClass():GetFName():ToString()
+end
+
 local function TuneClashWindow(context)
-    TuneSwitchAttack(context)
-    SWITCH_DEFLECT.inject(context)
-    KeepBack(context)
-    if Settings.ClashWindowFrames <= 0 then return end
     local ability = Unwrap(context)
     if not valid(ability) then return end
-    local className = safe(function() return ability:GetClass():GetFName():ToString() end)
-    if className ~= CLASH_COUNTER_CLASS then return end
+    local className = safe(AbilityClassName, ability)
+    if className == SWITCH_BLOCK.ability then
+        -- The equipped tag may arrive after this event. Wake the sampler for the first switch.
+        STABILITY.chirenSwitchAt = os.clock()
+        STABILITY.chirenSampleAt = nil
+        if not STABILITY.heavyDiscoveryEnabled then STABILITY.nextHeavySweepAt = nil end
+        TuneSwitchAttack(ability)
+        SWITCH_DEFLECT.inject(ability)
+        KeepBack()
+        return
+    end
+    if Settings.ClashWindowFrames <= 0 or className ~= CLASH_COUNTER_CLASS then return end
     local timeline = readField(ability, "Main")
     if not valid(timeline) then return end
     local row, count = nil, 0
@@ -3208,7 +3269,8 @@ local function TuneClashWindow(context)
     else
         base = current
     end
-    local equipped = ChiRenEquipped(ability)
+    local asc = safe(function() return ability:GetAbilitySystemComponentFromActorInfo() end)
+    local equipped = ChiRenEquipped(asc)
     if equipped == nil then return end
     local wanted = equipped and (Settings.ClashWindowFrames / CLASH_FRAME_RATE) or base
     if wanted < CLASH_MIN_SECONDS then wanted = CLASH_MIN_SECONDS end
@@ -3255,9 +3317,6 @@ local function Tick()
     if not GetPlayerPawn() then return end
     TryHitreactHook()
     TryDeflectHook()
-    for _, name in ipairs(HEAVY_CLASSES) do
-        HookHeavy(name)
-    end
     TuneDeflectWindow()
     TryClashWindowHook()
 end
@@ -3279,7 +3338,9 @@ end
 
 
 function STABILITY.ObservePlayer()
-    local key = STABILITY.PlayerKey()
+    local pawn = GetPlayerPawn()
+    if not pawn then return false end
+    local key = STABILITY.PlayerKey(pawn)
     -- A transient nil (controller lookup briefly failing) must not wipe combat state. Only a
     -- confirmed new pawn clears it; while nil, pause this tick and keep the previous state.
     if key == nil then return false end
@@ -3301,11 +3362,13 @@ function STABILITY.ObservePlayer()
         breakMeter = {}
         TORNADO.combo, TORNADO.followup = 0, nil
         STABILITY.deflectSource = nil
-        SWITCH_KEEP.snap, SWITCH_KEEP.frozen, SWITCH_KEEP.wasEquipped = nil, nil, nil
-        SWITCH_KEEP.lastTier, SWITCH_KEEP.backAt = nil, 0
+        SWITCH_KEEP.snap, SWITCH_KEEP.frozen = nil, nil
+        SWITCH_KEEP.lastTier, SWITCH_KEEP.backAt, SWITCH_KEEP.lastTickAt = nil, 0, 0
+        STABILITY.chirenSampleAt, STABILITY.chirenSwitchAt = nil, nil
+        STABILITY.nextHeavySweepAt, STABILITY.chirenAssetLookupAt = nil, nil
         LogKey("player changed; transient state cleared")
     end
-    return true
+    return pawn
 end
 
 local function TickSafe()
@@ -3322,7 +3385,8 @@ local function SampleSafe()
         local slowOk, slowErr = pcall(CLASH_SLOWMO.restore)
         if not slowOk then logError(slowErr) end
     end
-    if not STABILITY.ObservePlayer() then
+    local pawn = STABILITY.ObservePlayer()
+    if not pawn then
         -- Travel/loading: reset the baseline so the gap is not reported as a hitch.
         STABILITY.lastSampleAt = os.clock()
         return false
@@ -3335,8 +3399,34 @@ local function SampleSafe()
         STABILITY.lastSampleAt = now
     end
     if Settings.FireEnabled then STABILITY.RunBounded("burning", CheckBurning) end
-    if Settings.SwitchKeepStacks then STABILITY.RunBounded("switch keep", KeepTick) end
-    if STABILITY.tornadoHud then STABILITY.RunBounded("tornado HUD", STABILITY.tornadoHud.tick) end
+
+    local now = os.clock()
+    if now < (STABILITY.chirenSampleAt or 0) then return false end
+    local asc = readField(pawn, "AbilitySystemComponent")
+    local equipped = ChiRenEquipped(asc)
+    local switchAt = STABILITY.chirenSwitchAt
+    local justSwitched = switchAt ~= nil and now - switchAt < 3.0
+    STABILITY.chirenSampleAt = (equipped or justSwitched) and now or now + 1.0
+    if Settings.SwitchKeepStacks then STABILITY.RunBounded("switch keep", KeepTick, pawn, asc, equipped) end
+    if STABILITY.tornadoHud then STABILITY.RunBounded("tornado HUD", STABILITY.tornadoHud.tick, asc, equipped) end
+    if not STABILITY.heavyDiscoveryComplete and now >= (STABILITY.nextHeavySweepAt or 0) then
+        local ready = equipped == true or justSwitched
+        local source = ready and "active weapon" or "weapon slots"
+        if not ready then
+            ready = ChiRenInWeaponSlots(pawn)
+            if ready == nil then
+                source = "loaded weapon asset"
+                ready = FindChiRenWeaponAsset() ~= nil
+            end
+        end
+        STABILITY.nextHeavySweepAt = now + (ready and 3.0 or 1.0)
+        local resumed = ready and STABILITY.heavyDiscoveryEnabled ~= true
+        if ready ~= STABILITY.heavyDiscoveryEnabled then
+            STABILITY.heavyDiscoveryEnabled = ready
+            LogKey("heavy discovery: %s (%s)", ready and "active" or "waiting for ChiRen", source)
+        end
+        if ready then STABILITY.RunBounded("heavy discovery", STABILITY.DiscoverHeavySkills, resumed) end
+    end
     return false
 end
 
@@ -3345,19 +3435,16 @@ log(VERSION .. " loaded")
 if Settings.HighlightTornadoReady then
     local ok, hud = pcall(function()
         local tierThree = { TagName = FName("CharacterState.AbilityState.Long.Buff.Lv3", EFindName.FNAME_Add) }
-        local equipped = { TagName = FName(CHIREN_EQUIP_TAG, EFindName.FNAME_Add) }
         return require("chiren_tornado_hud")({
             valid = valid, fullName = FullName, read = readField, find = FindAllOf,
             finite = STABILITY.IsFiniteNumber, trace = LogEvent, error = logError,
-            ready = function()
+            ready = function(asc, equipped)
+                if equipped ~= true then return false end
                 local castAt = STABILITY.tornadoCastAt
                 if castAt and os.clock() - castAt < 3.0 then return false end
-                local _, asc = PlayerAbilities()
                 if not valid(asc) then return false end
                 local tierCount = safe(function() return asc:GetGameplayTagCount(tierThree) end)
-                if type(tierCount) ~= "number" or tierCount <= 0 then return false end
-                local equipCount = safe(function() return asc:GetGameplayTagCount(equipped) end)
-                return type(equipCount) == "number" and equipCount > 0
+                return type(tierCount) == "number" and tierCount > 0
             end,
         })
     end)
@@ -3420,10 +3507,6 @@ function STABILITY.StartLoop(delay, callback)
     if not ok then logError("timer registration failed: " .. tostring(err)) end
 end
 
--- Discovery only finds classes and registers hooks; once hooked, combat runs event-driven. A slower
--- sweep halves the periodic FindAllOf cost on fresh saves without delaying any registered hook.
+-- Install the shared combat hooks even before the player equips ChiRen.
 STABILITY.StartLoop(3000, TickSafe)
 STABILITY.StartLoop(300, SampleSafe)
-if Settings.ClashSlowmoEnabled or Settings.SwitchSlowmoEnabled then
-    STABILITY.StartLoop(16, CLASH_SLOWMO.frameStep)
-end

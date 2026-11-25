@@ -89,12 +89,12 @@ return function(api)
         for key, entry in pairs(tinted) do restore(key, entry) end
     end
 
-    local function tick()
+    local function tick(asc, equipped)
         if disabled then
             reset()
             return
         end
-        if not api.ready() then
+        if not api.ready(asc, equipped) then
             if wasReady or next(tinted) ~= nil then reset() end
             return
         end

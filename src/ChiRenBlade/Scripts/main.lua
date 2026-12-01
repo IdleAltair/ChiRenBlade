@@ -33,7 +33,7 @@ do
 end
 
 local MOD = "ChiRenBlade"
-local VERSION = "1.1.1"
+local VERSION = "1.1.2"
 
 local DEFAULTS = {
     Charges = 6,
@@ -3409,21 +3409,18 @@ local function SampleSafe()
     STABILITY.chirenSampleAt = (equipped or justSwitched) and now or now + 1.0
     if Settings.SwitchKeepStacks then STABILITY.RunBounded("switch keep", KeepTick, pawn, asc, equipped) end
     if STABILITY.tornadoHud then STABILITY.RunBounded("tornado HUD", STABILITY.tornadoHud.tick, asc, equipped) end
-    if not STABILITY.heavyDiscoveryComplete and now >= (STABILITY.nextHeavySweepAt or 0) then
+    -- The stowed-state gate stays free of lookups: the asset probe alone measured 25-30 ms per
+    -- call, i.e. the whole periodic hitch. Discovery runs off the equip tag or a switch wake only.
+    if not STABILITY.heavyDiscoveryComplete and (equipped == true or now >= (STABILITY.nextHeavySweepAt or 0)) then
+        local gateAt = os.clock()
         local ready = equipped == true or justSwitched
-        local source = ready and "active weapon" or "weapon slots"
-        if not ready then
-            ready = ChiRenInWeaponSlots(pawn)
-            if ready == nil then
-                source = "loaded weapon asset"
-                ready = FindChiRenWeaponAsset() ~= nil
-            end
-        end
-        STABILITY.nextHeavySweepAt = now + (ready and 3.0 or 1.0)
+        STABILITY.nextHeavySweepAt = now + (ready and 3.0 or 30.0)
+        local gateMs = (os.clock() - gateAt) * 1000
+        if gateMs >= 0.5 then LogKey("heavy discovery gate: %.1f ms", gateMs) end
         local resumed = ready and STABILITY.heavyDiscoveryEnabled ~= true
         if ready ~= STABILITY.heavyDiscoveryEnabled then
             STABILITY.heavyDiscoveryEnabled = ready
-            LogKey("heavy discovery: %s (%s)", ready and "active" or "waiting for ChiRen", source)
+            LogKey("heavy discovery: %s", ready and "active" or "waiting for ChiRen")
         end
         if ready then STABILITY.RunBounded("heavy discovery", STABILITY.DiscoverHeavySkills, resumed) end
     end

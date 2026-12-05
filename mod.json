@@ -3,12 +3,13 @@
   "folder": "ChiRenBlade",
   "author": "Altair",
   "contributors": [
+    "GPT-6.2-Sol (v1.5 firebird and visuals, main)",
     "DeepSeek-V4.1-Flash-1017 (Qoder model selector, main)",
     "Qwen4-Max-Preview (Qoder model selector, main)",
-    "Gemini (Argon, support)",
-    "Kimi (K3.1 Pro, support)",
     "GPT-6.1-Sol (stability candidate, support)",
-    "GPT-6.2-Sol (v1.5 firebird and visuals, main)",
+    "Kimi (K3.1 Pro, support)",
+    "Gemini Argon (support)",
+    "Gemini Neon (tutorial and tuning guide, support)",
     "Gemini Hydrogen (stability candidate, support)"
   ],
   "version": "1.5",

@@ -3,12 +3,13 @@
   "folder": "ChiRenBlade",
   "author": "Altair",
   "contributors": [
+    "GPT-6.2-Sol",
     "DeepSeek-V4.1-Flash-1017",
     "Qwen4-Max-Preview",
-    "Gemini",
-    "Kimi",
     "GPT-6.1-Sol",
-    "GPT-6.2-Sol",
+    "Kimi",
+    "Gemini Argon",
+    "Gemini Neon",
     "Gemini Hydrogen"
   ],
   "version": "1.5",

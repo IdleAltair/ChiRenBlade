@@ -30,7 +30,7 @@
 
 | `Scripts/config.lua` 设置 | 默认值 | 用法 |
 | --- | --- | --- |
-| `OwlFirebirdEnabled` | `true` | 设为 `false` 关闭上述两种拼刀派生。炽刃战技原有的火鸟动画由 `OwlLTEnabled` 控制。 |
+| `OwlFirebirdEnabled` | `true` | 设为 `false` 关闭上述两种拼刀派生。 |
 | `OwlFirebirdHeavyWindowSeconds` | `1.0` | 派生窗口，单位为秒，允许 `1.0` 到 `5.0`。类型错误或超出范围时使用默认值。 |
 
 保存配置后需完全退出并重启游戏。火鸟下砸沿用游戏原生绝影技能的伤害结算，实际伤害会随武器搭配变化。下砸后 0.15 秒出现火龙卷爆散，为范围内的敌人施加燃烧和缠身火。
@@ -38,3 +38,8 @@
 火鸟变身时屏蔽角色身上的原生黑雾，并替换缠绕拖尾的材质。测试录像中原来的黑色拖尾已消失，黄色仍不明显。角色额外挂载的双层火焰关闭。
 
 沿用旧配置时，若未填写 `OwlFirebirdHeavyWindowSeconds`，旧键 `OwlClashFollowupWindowSeconds` 仍可使用，有效范围同为 1 到 5 秒。
+
+## 作者与贡献者
+
+- **作者**：Altair
+- **主要与协助贡献**：GPT-6.2-Sol、DeepSeek-V4.1-Flash-1017、Qwen4-Max-Preview、GPT-6.1-Sol、Kimi、Gemini Argon、Gemini Neon、Gemini Hydrogen

@@ -1,6 +1,5 @@
 -- ============================================================================
--- 影之刃零 · 炽刃 Mod 配置文件 (ChiRen Blade 1.1 Settings)
--- 调参向导整理：猫猫 (Gemini) 喵～
+-- 影之刃零 · 炽刃 Mod 1.5 配置文件 (ChiRen Blade 1.5 Settings)
 --
 -- 【怎么改设置喵？】
 -- 1. 只修改等号「=」右边的数字或 true/false，不要改动左边的英文名字，也不要删掉行尾的逗号「,」。
@@ -92,6 +91,9 @@ return {
     -- 【有效范围：0 ~ 60】默认 15 秒。
     -- Blade fire duration applied or extended on Whirlwind cast in seconds (0-60).
     TornadoBurnSeconds = 15,
+
+    -- 风回云卷爆散命中敌人后施加原生燃烧和缠身火。默认 5 秒，填 0 = 关闭（0 ~ 30）。
+    TornadoImpactBurnSeconds = 5,
 
 
     -- ========================================================================
@@ -186,6 +188,23 @@ return {
     -- 拼刀或切刀 GP 累积满一定次数后，是否用游戏原生 Break 受击强行打断敌人（true = 开启，false = 关闭）。
     -- Interrupt the enemy with native Break hit reaction every N clashes (true/false).
     BreakOnClash = true,
+    -- 蓝光与黑光立即打断，走独立入口，成功后仍可按重击派生。
+    BreakOnBlueOrBlackClash = true,
+
+    -- 是否启用蓝光／黑光拼刀与累计破防后的重击火鸟派生（true = 开启，false = 关闭）。
+    OwlFirebirdEnabled = true,
+
+    -- 在窗口内重新按下重击即可派生。窗口长度默认 1 秒，可设为 1 ~ 5 秒。
+    OwlFirebirdHeavyWindowSeconds = 1.0,
+
+    -- 炽刃战技的火鸟动画，与拼刀派生分别设置。
+    OwlLTEnabled = true,
+    OwlFlameColorEnabled = true,
+
+    -- 火鸟落地后的龙卷爆散以爆散点为中心判定一次。半径单位为厘米（0 ~ 1000）。
+    -- 单次命中挂原生燃烧与缠身火，默认 5 秒（0 ~ 30 秒），设为 0 关闭。
+    OwlImpactBurnRadius = 300,
+    OwlImpactBurnSeconds = 5,
 
     -- 触发一次破防打断所需的拼刀次数（同一敌人 30 秒未拼刀则清零计数）。
     -- 【有效范围：1 ~ 10】默认 3 次（填 1 = 每次拼刀都打断喵）。

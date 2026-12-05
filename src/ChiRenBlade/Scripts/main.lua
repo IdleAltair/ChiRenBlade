@@ -33,7 +33,7 @@ do
 end
 
 local MOD = "ChiRenBlade"
-local VERSION = "1.1.2"
+local VERSION = "1.5"
 
 local DEFAULTS = {
     Charges = 6,
@@ -60,9 +60,11 @@ local DEFAULTS = {
     TornadoDamageScale = 1.0,
     TornadoDamageSeconds = 4.0,
     TornadoBurnSeconds = 15,
+    TornadoImpactBurnSeconds = 5,
     TornadoEasyCast = false,
     HighlightTornadoReady = true,
     BreakOnClash = true,
+    BreakOnBlueOrBlackClash = false,
     BreakThreshold = 3,
     BreakHoldSeconds = 1.2,
     ClashSlowmoEnabled = false,
@@ -91,6 +93,20 @@ local DEFAULTS = {
     LogImportant = true,
     LogEvents = false,
     EnemyBurnVisual = true,
+    OwlLTEnabled = true,
+    OwlLTDistance = 360,
+    OwlLTFlightSeconds = 0.95,
+    OwlFirebirdEnabled = true,
+    OwlFirebirdHeavyWindowSeconds = 1.0,
+    -- Hidden legacy keys preserve settings from pre-1.5 config.lua files.
+    OwlClashFollowupEnabled = true,
+    OwlClashBreakEnabled = true,
+    OwlClashFollowupWindowSeconds = 1.0,
+    OwlClashFollowupInvulnSeconds = 1.1,
+    OwlClashFollowupDistance = 650,
+    OwlFlameColorEnabled = true,
+    OwlImpactBurnRadius = 300,
+    OwlImpactBurnSeconds = 5,
 }
 
 -- The game's global combat config asset holds the block-parry perfect window.
@@ -303,6 +319,7 @@ local LIMITS = {
     TornadoDamageScale = { 1.0, 3.0 },
     TornadoDamageSeconds = { 1.0, 8.0 },
     TornadoBurnSeconds = { 0, 60 },
+    TornadoImpactBurnSeconds = { 0, 30 },
     BreakThreshold = { 1, 10 },
     BreakHoldSeconds = { 0, 3 },
     ClashSlowmoSpeed = { 0.05, 1.0 },
@@ -325,6 +342,14 @@ local LIMITS = {
     SwitchTornadoBurnSeconds = { 0, 30 },
     SwitchTornadoBurnEvery = { 1, 20 },
     SwitchTornadoStopDistance = { 0, 500 },
+    OwlLTDistance = { 50, 800 },
+    OwlLTFlightSeconds = { 0.2, 3.0 },
+    OwlFirebirdHeavyWindowSeconds = { 1.0, 5.0 },
+    OwlClashFollowupWindowSeconds = { 1.0, 5.0 },
+    OwlClashFollowupInvulnSeconds = { 0, 3.0 },
+    OwlClashFollowupDistance = { 0, 800 },
+    OwlImpactBurnRadius = { 0, 1000 },
+    OwlImpactBurnSeconds = { 0, 30 },
 }
 
 local Settings = {}
@@ -366,6 +391,9 @@ if okConfig and type(config) == "table" then
     end
 elseif not okConfig then
     log("config.lua not read; every setting uses its default.")
+end
+if okConfig and type(config) == "table" and config.OwlFirebirdHeavyWindowSeconds == nil then
+    Settings.OwlFirebirdHeavyWindowSeconds = Settings.OwlClashFollowupWindowSeconds
 end
 if Settings.TornadoClashMin > Settings.TornadoClashMax then
     log("config.lua: TornadoClashMin is above TornadoClashMax; 1 and 6 are used.")
@@ -993,7 +1021,7 @@ local function TryInvulnerable(seconds)
         return
     end
     invulnHandle = result
-    STABILITY.invulnOwner = { asc = abilities, key = STABILITY.PlayerKey() }
+    STABILITY.invulnOwner = { asc = abilities, key = STABILITY.PlayerKey(), endsAt = os.clock() + seconds }
     if Settings.LogEvents then
         LogEvent("invuln: applied %.1f s handle=%s tag %s -> %s", seconds, HandleText(result),
             tostring(before), tostring(InvulnerableCount(abilities)))
@@ -1175,7 +1203,7 @@ ApplyBreakSource = function(target, label)
     local after = CurrentHitState(comp)
     LogEvent("break source %s: ok=%s result=%s state %s -> %s", label, tostring(ok),
         tostring(result), before, after)
-    return ok and after ~= "None" and after ~= before
+    return ok and after ~= before and after:find(".Break.", 1, true) ~= nil
 end
 
     -- Export the native hitreact source builder for the switch-GP tornado damage.
@@ -1227,42 +1255,42 @@ end
 local BREAK_DEDUPE_SECONDS = 0.8
 local BREAK_RETRY_DELAYS_MS = { 150, 400 }
 
-local function TryBreakClash(target, comp)
-    if not Settings.BreakOnClash or not valid(target) then return end
+local function TryBreakClash(target, comp, instantBreak, onMeterBreak)
+    if (not instantBreak and not Settings.BreakOnClash) or not valid(target) then return end
     local name = FullName(target)
     local now = os.clock()
-    if name == lastBreakName and now - lastBreakAt < BREAK_DEDUPE_SECONDS then
-        return
+    if not instantBreak then
+        if name == lastBreakName and now - lastBreakAt < BREAK_DEDUPE_SECONDS then
+            return
+        end
+        lastBreakName, lastBreakAt = name, now
+        local meterName = MeterKey(name)
+        local count = AddBreakMeter(meterName, now)
+        if count < Settings.BreakThreshold then
+            LogEvent("break meter: %d/%d on %s, no interrupt", count, Settings.BreakThreshold, meterName)
+            return
+        end
+        breakMeter[meterName] = nil
+        LogEvent("break meter full: %s (%d/%d)", meterName, count, Settings.BreakThreshold)
     end
-    lastBreakName, lastBreakAt = name, now
-    local meterName = MeterKey(name)
-    local count = AddBreakMeter(meterName, now)
-    if count < Settings.BreakThreshold then
-        LogEvent("break meter: %d/%d on %s, no interrupt", count, Settings.BreakThreshold, meterName)
-        return
-    end
-    breakMeter[meterName] = nil
     if not valid(comp) then
-        LogEvent("break meter full: %s (%d/%d); no hitreact component", meterName, count,
-            Settings.BreakThreshold)
+        LogEvent("break: no hitreact component for %s", MeterKey(name))
         return
     end
     breakToken = breakToken + 1
     local token = breakToken
     breakStartedAt = now
-    LogEvent("break meter full: %s (%d/%d); playing the native Break hitreact", meterName, count,
-        Settings.BreakThreshold)
-    local maintaining = false
+    LogEvent("break: playing the native Break hitreact on %s", MeterKey(name))
+    local interrupted = false
     local ownerKey = STABILITY.PlayerKey()
     local function attempt(label)
-        if token ~= breakToken or not STABILITY.SamePlayer(ownerKey) or not valid(target) then
+        if interrupted or token ~= breakToken or not STABILITY.SamePlayer(ownerKey) or not valid(target) then
             return false
         end
         if ApplyBreakSource(target, label) then
-            if not maintaining then
-                maintaining = true
-                MaintainBreak(target, comp, token)
-            end
+            interrupted = true
+            MaintainBreak(target, comp, token)
+            if not instantBreak and onMeterBreak then onMeterBreak() end
             return true
         end
         return false
@@ -1342,12 +1370,12 @@ local TORNADO = {
     followup = nil, followupSeconds = 4.0,
 }
 
-function TORNADO.topTier()
-    if not Settings.TornadoEasyCast or TORNADO.broken then return end
+function TORNADO.topTier(forProbe)
+    if not forProbe and (not Settings.TornadoEasyCast or TORNADO.broken) then return end
     local pawn, asc = PlayerAbilities()
     if not valid(asc) then return end
     local tier = BladeBuffTier(asc)
-    if tier == nil or tier >= 3 then return end
+    if tier == nil or tier >= 3 then return tier, tier end
     local passive = nil
     local passives = safe(FindAllOf, "GA_Hun_ChiRen_Passive_C")
     if passives then
@@ -1375,9 +1403,11 @@ function TORNADO.topTier()
         end
     end
     if not valid(TORNADO.increase) then
-        TORNADO.broken = true
-        logError("tornado easy: tier-up effect missing; easy cast disabled")
-        return
+        if not forProbe then
+            TORNADO.broken = true
+            logError("tornado easy: tier-up effect missing; easy cast disabled")
+        end
+        return tier, tier
     end
     if not valid(passive) then
         -- The ChiRen passive is inactive while another weapon (e.g. WhiteShadow) is equipped.
@@ -1387,7 +1417,7 @@ function TORNADO.topTier()
             TORNADO.passiveMissLogs = TORNADO.passiveMissLogs + 1
             LogEvent("tornado easy: ChiRen passive inactive (weapon swapped); will retry next clash")
         end
-        return
+        return tier, tier
     end
     TORNADO.passiveMissLogs = 0
     local before = tier
@@ -1401,6 +1431,7 @@ function TORNADO.topTier()
         TORNADO.logs = TORNADO.logs + 1
         LogEvent("tornado easy: blade tier %d->%d", tier, before)
     end
+    return tier, before
 end
 
 local CLASH_SLOWMO = {
@@ -1551,10 +1582,13 @@ function CLASH_SLOWMO.start(enabled, speed, seconds)
     end
 end
 
-local function GrantCharges(source)
+local function GrantCharges(source, instantBreak, onMeterBreak)
     local now = os.clock()
     local isSwitchGp = source.switch
-    if now - lastClash < Settings.CooldownSeconds then return end
+    if now - lastClash < Settings.CooldownSeconds then
+        if instantBreak then TryBreakClash(source.target, source.component, true) end
+        return
+    end
     lastClash = now
     charges = Settings.Charges
     LogEvent("clash: %d free heavy attacks%s", charges, isSwitchGp and " [switch GP]" or "")
@@ -1566,7 +1600,7 @@ local function GrantCharges(source)
         TORNADO.combo = math.min(TORNADO.combo + 1, Settings.TornadoClashMax)
         LogEvent("tornado combo: %d/%d", TORNADO.combo, Settings.TornadoClashMax)
     end
-    TryBreakClash(source.target, source.component)
+    TryBreakClash(source.target, source.component, instantBreak, onMeterBreak)
     if isSwitchGp then
         CLASH_SLOWMO.start(Settings.SwitchSlowmoEnabled, Settings.SwitchSlowmoSpeed, Settings.SwitchSlowmoSeconds)
         -- Match the execution's timing: the tornado erupts as the sweep follows through.
@@ -1587,6 +1621,46 @@ end
 -- Missing or expired evidence leaves the game's native deflect behavior alone.
 local DEFLECT_SOURCE_SECONDS = 0.10
 
+do
+    local BLUE_EYE = 2
+    local POWER_ATTACK = 4
+
+    local function attackType(action, field)
+        local ok, value = pcall(function() return action[field] end)
+        if ok and type(value) == "number" then return value end
+    end
+
+    local function readClashType(component, target, parameter)
+        local handle = Unwrap(parameter)
+        if type(handle) ~= "number" then return nil end
+        local targetPath = FullName(target):match("^%S+%s+(.+)$")
+        if not targetPath then return nil end
+        local prefix = targetPath .. "."
+        local matched, result
+        -- The native pre-hook runs before the game removes this handle from ReceiveFrames.
+        component.ReceiveFrames:ForEach(function(key, entry)
+            if matched or Unwrap(key) ~= handle then return end
+            matched = true
+            local action = Unwrap(entry).SourceAction
+            if action and not valid(action) then action = action:Get() end
+            if not valid(action) then return end
+            local actionPath = FullName(action):match("^%S+%s+(.+)$")
+            if not actionPath or actionPath:sub(1, #prefix) ~= prefix then return end
+            result = attackType(action, "DeflectBulletType")
+                or attackType(action, "DeflectType")
+                or attackType(action, "Deflect Bullet Type")
+        end)
+        return result
+    end
+
+    function STABILITY.IsBlueOrBlackClash(component, target, parameter)
+        local value = safe(readClashType, component, target, parameter)
+        local eligible = value == BLUE_EYE or value == POWER_ATTACK
+        LogEvent("clash attack type: %s, blue/black=%s", tostring(value), tostring(eligible))
+        return eligible
+    end
+end
+
 local function TryDeflectHook()
     if hookedDeflect or not Settings.TriggerOnDeflect then return end
     if not STABILITY.DiscoveryReady("deflect") then return end
@@ -1594,7 +1668,7 @@ local function TryDeflectHook()
     if not components or #components == 0 then return end
     local classPath = classPathOf(components[1])
     if not classPath then return end
-    local ok, err = STABILITY.TryRegisterHook(classPath .. ":ConsumeReceivedFrame", function(context)
+    local ok, err = STABILITY.TryRegisterHook(classPath .. ":ConsumeReceivedFrame", function(context, handleParameter)
         local self = Unwrap(context)
         local owner = safe(function() return self:GetOuter() end)
         if not IsPlayerActor(owner) then return end
@@ -1612,7 +1686,16 @@ local function TryDeflectHook()
             or not valid(source.target) then return end
         if source.switch and not (Settings.SwitchDeflectInject and Settings.SwitchDeflectFrames > 0)
             and not Settings.SwitchAttackBlock then return end
-        GrantCharges(source)
+        local followup = not source.switch and STABILITY.owlClash
+        local manual = followup and Settings.OwlFirebirdEnabled and Settings.OwlClashFollowupEnabled
+        local eligible = (Settings.BreakOnBlueOrBlackClash or manual)
+            and STABILITY.IsBlueOrBlackClash(self, source.target, handleParameter)
+        local onMeterBreak
+        if followup and Settings.OwlFirebirdEnabled and Settings.OwlClashBreakEnabled then
+            onMeterBreak = function() safe(followup.arm, source.target, source, "meter break") end
+        end
+        GrantCharges(source, Settings.BreakOnBlueOrBlackClash and eligible, onMeterBreak)
+        if eligible and manual then safe(followup.arm, source.target, source, "blue/black clash") end
     end)
     if ok then
         hookedDeflect = true
@@ -1937,7 +2020,7 @@ local function ApplyTornadoBurn(seconds)
 end
 
 OnTornadoCast = function(self, freeAttack)
-    local _, abilities = PlayerAbilities()
+    local pawn, abilities = PlayerAbilities()
     local tier = BladeBuffTier(abilities)
     local streak = TORNADO.combo
     -- The second cast of a double cast has no fresh streak; reuse the first cast's factor.
@@ -1955,6 +2038,12 @@ OnTornadoCast = function(self, freeAttack)
     STABILITY.tornadoCastAt = os.clock()
     STABILITY.tornadoCastAbility = valid(self) and self:GetAddress() or nil
     STABILITY.tornadoCastInvuln = Settings.TornadoInvulnSeconds
+    if Settings.TornadoImpactBurnSeconds > 0 and valid(pawn) and valid(self) then
+        STABILITY.whirlwindBurn = {
+            key = STABILITY.PlayerKey(pawn), ability = self, started = STABILITY.tornadoCastAt,
+            targets = {}, reported = {},
+        }
+    end
     LogEvent("tornado cast: streak=%d tier=%d multiplier=x%.2f free=%s%s", streak, tier, factor,
         tostring(freeAttack), reused and " followup" or "")
     TORNADO.combo = 0
@@ -1978,6 +2067,7 @@ OnTornadoCast = function(self, freeAttack)
                         os.clock() - STABILITY.tornadoCastAt)
                     STABILITY.tornadoCastAt = nil
                     STABILITY.tornadoCastAbility = nil
+                    STABILITY.whirlwindBurn = nil
                 end
                 RestoreTornadoBullets("timeout")
             end
@@ -2011,6 +2101,10 @@ local function HeavyActivate(name, self, classPath)
             local castOk, castErr = pcall(OnTornadoCast, self, charges > 0)
             if not castOk then logError("tornado cast: " .. tostring(castErr)) end
         elseif name == "GA_Hun_ChiRen_C_C" then
+            if STABILITY.owlLT then
+                local ok, err = pcall(STABILITY.owlLT, self)
+                if not ok then logError("owl LT trial: " .. tostring(err)) end
+            end
             -- The paid whirlwind variant also gets the whirlwind invulnerability.
             if Settings.TornadoInvulnSeconds > 0 then
                 LogEvent("tornado invuln: %.1f s (C)", Settings.TornadoInvulnSeconds)
@@ -2067,100 +2161,52 @@ local function HeavyActivate(name, self, classPath)
         end
 end
 
-local function HookHeavy(name)
-    if hookedHeavy[name] then return end
+local function HookHeavy(name, allowInstanceSearch)
+    if hookedHeavy[name] and (name ~= "GA_Hun_ChiRen_BSup_C" or hookedHeavy[name .. "_end"]) then return end
     if not STABILITY.DiscoveryReady("heavy:" .. name) then return end
-    -- B/BBB keep their event graph on a parent class, so a missing K2_ActivateAbility on the child is
-    -- expected and resolved by the parent fallback below; only a failed fallback is a real error.
-    local isParentFallback = name == "GA_Hun_ChiRen_B_C" or name == "GA_Hun_ChiRen_BBB_C"
-    -- We only use one instance to find its class and the inherited event graph.
-    local found, object
-    if type(FindFirstOf) == "function" then
-        found, object = pcall(FindFirstOf, name)
+    if name == "GA_Hun_ChiRen_B_C" or name == "GA_Hun_ChiRen_BBB_C" then
+        -- Both abilities inherit the same activation graph.
+        local path = "/PBZCombatAsset/Prototypes/Abilities/Base/BP_HeavyAttack_Base.BP_HeavyAttack_Base_C:K2_ActivateAbility"
+        if not valid(safe(StaticFindObject, path)) then return end
+        local ok, err = STABILITY.TryRegisterHook(path, function(context)
+            local ability = Unwrap(context)
+            local actual = valid(ability) and safe(function() return ability:GetClass():GetFName():ToString() end)
+            if actual ~= "GA_Hun_ChiRen_B_C" and actual ~= "GA_Hun_ChiRen_BBB_C" then return end
+            local classPath = classPathOf(ability)
+            if classPath then HeavyActivate(actual, ability, classPath) end
+        end)
+        if ok then
+            hookedHeavy.GA_Hun_ChiRen_B_C, hookedHeavy.GA_Hun_ChiRen_BBB_C = true, true
+            LogKey("hooked ChiRen B and BBB through shared heavy activation graph")
+        elseif STABILITY.HookExhausted(path) then
+            hookedHeavy.GA_Hun_ChiRen_B_C, hookedHeavy.GA_Hun_ChiRen_BBB_C = true, true
+            logError("heavy parent hook unavailable: " .. tostring(err))
+        end
+        return
     end
-    if not found then
-        local objects = safe(FindAllOf, name)
-        object = objects and objects[1]
+
+    local asset = name:sub(1, -3)
+    local classPath = "/PBZCombatAsset/ActorData/Players/Hun/Abilities/LongBlade/ChiRen/" .. asset .. "." .. name
+    if not valid(safe(StaticFindObject, classPath)) then
+        if not allowInstanceSearch then return end
+        local object
+        if type(FindFirstOf) == "function" then object = safe(FindFirstOf, name) end
+        if not valid(object) then
+            local objects = safe(FindAllOf, name)
+            object = objects and objects[1]
+        end
+        if not valid(object) then return end
+        classPath = classPathOf(object)
+        if not classPath then return end
     end
-    if not valid(object) then return end
-    local classPath = classPathOf(object)
-    if not classPath then return end
-    local anyOk = false
-    local ok, err = STABILITY.TryRegisterHook(classPath .. ":K2_ActivateAbility", function(context)
-        HeavyActivate(name, Unwrap(context), classPath)
-    end)
-    if ok then
-        anyOk = true
-        LogKey("hooked heavy %s", name)
-    else
-        if isParentFallback then
-            LogEvent("heavy hook %s: %s (event graph on parent; falling back)", name, tostring(err))
-        else
-            logError("heavy hook " .. name .. ": " .. tostring(err))
-        end
-        if isParentFallback then
-            local classObj = safe(function() return object:GetClass() end)
-            local parent = valid(classObj) and readField(classObj, "SuperStruct") or nil
-            if valid(parent) then
-                local parentPath = safe(function()
-                    return parent:GetFullName():gsub("^%S+%s+", "")
-                end)
-                if parentPath then
-                    local pOk, pErr = STABILITY.TryRegisterHook(parentPath .. ":K2_ActivateAbility",
-                        function(context)
-                            local self = Unwrap(context)
-                            local actual = valid(self) and safe(function()
-                                return self:GetClass():GetFName():ToString()
-                            end) or nil
-                            if actual == name then
-                                HeavyActivate(name, self, classPath)
-                            end
-                        end)
-                    if pOk then anyOk = true end
-                    LogEvent("heavy hook %s parent=%s hook ok=%s%s", name, parentPath,
-                        tostring(pOk), pOk and "" or (" err=" .. tostring(pErr)))
-                    if not pOk then
-                        -- BP_B_Base_C / BP_BBB_Base_C are empty; the event graph is one level up.
-                        local grand = readField(parent, "SuperStruct")
-                        if valid(grand) then
-                            local grandPath = safe(function()
-                                return grand:GetFullName():gsub("^%S+%s+", "")
-                            end)
-                            if grandPath then
-                                local gOk, gErr = STABILITY.TryRegisterHook(
-                                    grandPath .. ":K2_ActivateAbility", function(context)
-                                        local self = Unwrap(context)
-                                        local actual = valid(self) and safe(function()
-                                            return self:GetClass():GetFName():ToString()
-                                        end) or nil
-                                        if actual == name then
-                                            HeavyActivate(name, self, classPath)
-                                        end
-                                    end)
-                                if gOk then anyOk = true end
-                                LogEvent("heavy hook %s grandparent=%s hook ok=%s%s", name, grandPath,
-                                    tostring(gOk), gOk and "" or (" err=" .. tostring(gErr)))
-                            end
-                        end
-                    end
-                end
-            else
-                LogEvent("heavy hook %s has no SuperStruct", name)
-            end
-        end
-    end
-    if anyOk then
-        hookedHeavy[name] = true
-        if not ok then
-            LogKey("hooked heavy %s (via parent)", name)
-        end
-    else
-        if STABILITY.HookExhausted(classPath .. ":K2_ActivateAbility") then
-            hookedHeavy[name] = true
-            if isParentFallback then
-                logError("heavy hook " .. name .. ": parent fallback also failed: " .. tostring(err))
-            end
-        end
+    if not hookedHeavy[name] then
+        local path = classPath .. ":K2_ActivateAbility"
+        local ok, err = STABILITY.TryRegisterHook(path, function(context)
+            HeavyActivate(name, Unwrap(context), classPath)
+        end)
+        if ok or STABILITY.HookExhausted(path) then hookedHeavy[name] = true end
+        if ok then LogKey("hooked heavy %s", name)
+        else LogEvent("heavy hook %s deferred (%s)", name, tostring(err)) end
     end
     if name == "GA_Hun_ChiRen_BSup_C" and not hookedHeavy[name .. "_end"] then
         local okEnd, errEnd = STABILITY.TryRegisterHook(classPath .. ":K2_OnEndAbility", function(context)
@@ -2172,6 +2218,7 @@ local function HookHeavy(name)
                     STABILITY.tornadoCastInvuln)
                 STABILITY.tornadoCastAt = nil
                 STABILITY.tornadoCastAbility = nil
+                STABILITY.whirlwindBurn = nil
             end
             local restored, restoreErr = pcall(RestoreTornadoBullets, "cast-end")
             if not restored then logError("tornado restore: " .. tostring(restoreErr)) end
@@ -2184,14 +2231,14 @@ local function HookHeavy(name)
     end
 end
 
-function STABILITY.DiscoverHeavySkills(resumed)
+function STABILITY.DiscoverHeavySkills(resumed, allowInstanceSearch)
     local complete = true
     for _, name in ipairs(HEAVY_CLASSES) do
         if resumed and not hookedHeavy[name] then STABILITY.discovery["heavy:" .. name] = nil end
-        HookHeavy(name)
+        HookHeavy(name, allowInstanceSearch)
         if not hookedHeavy[name] then complete = false end
     end
-    STABILITY.heavyDiscoveryComplete = complete
+    STABILITY.heavyDiscoveryComplete = complete and hookedHeavy.GA_Hun_ChiRen_BSup_C_end == true
 end
 
 
@@ -2294,7 +2341,7 @@ local SWITCH_BLOCK = {
 local SWITCH_DEFLECT = {
     path = "/PBZDeflectSystem/Actions/GAA_DeflectFrame.GAA_DeflectFrame_C",
     guidA = 0x43484952, guidB = 0x454E5357, track = 15,
-    broken = false, logs = 0, frameClass = nil, serial = 0,
+    broken = false, logs = 0, serial = 0,
 }
 
 -- The ASC already has the tag used by the tornado HUD. Keep the asset route for runtimes
@@ -2655,17 +2702,16 @@ function SWITCH_DEFLECT.inject(ability)
         return
     end
     if wanted <= 0 then return end
-    if not valid(SWITCH_DEFLECT.frameClass) then
-        SWITCH_DEFLECT.frameClass = ResolveObject(SWITCH_DEFLECT.path)
-    end
-    if not valid(SWITCH_DEFLECT.frameClass) then
-        SWITCH_DEFLECT.broken = true
-        logError("switch deflect: deflect frame class not loaded")
+    -- The Lua wrapper does not keep a generated class alive through map travel or GC.
+    local frameClass = ResolveObject(SWITCH_DEFLECT.path)
+    if not valid(frameClass) then
+        LogEvent("switch deflect: deflect frame class unavailable; will retry on next switch")
         return
     end
     SWITCH_DEFLECT.serial = SWITCH_DEFLECT.serial + 1
-    local frame = safe(StaticConstructObject, SWITCH_DEFLECT.frameClass, timeline,
-        FName("GAA_DeflectFrame_C_ChiRenSW_" .. tostring(SWITCH_DEFLECT.serial), EFindName.FNAME_Add))
+    local frameName = "GAA_DeflectFrame_C_ChiRenSW_" .. tostring(SWITCH_DEFLECT.serial)
+    LogEvent("switch deflect: constructing %s", frameName)
+    local frame = safe(StaticConstructObject, frameClass, timeline, FName(frameName, EFindName.FNAME_Add))
     if not valid(frame) then
         SWITCH_DEFLECT.broken = true
         logError("switch deflect: could not construct deflect frame")
@@ -2837,7 +2883,7 @@ function ApplyIgniteToEnemy(enemy, seconds)
                 if restore then restore() end
                 if ok then
                     applied = applied + 1
-                    if layer == 1 and STABILITY.burnVisual then
+                    if layer == 1 and Settings.EnemyBurnVisual and STABILITY.burnVisual then
                         STABILITY.RunBounded("enemy burn visual", STABILITY.burnVisual.apply, enemy, effectHandle, seconds)
                     end
                 end
@@ -2849,8 +2895,175 @@ function ApplyIgniteToEnemy(enemy, seconds)
     else
         LogKey("tornado ignite: failed (no GE applied)")
     end
+    return applied
 end
 
+local function IgniteAtOwlImpact(pawn, center, target)
+    local radius, seconds = Settings.OwlImpactBurnRadius, Settings.OwlImpactBurnSeconds
+    if radius <= 0 or seconds <= 0 or not valid(pawn) then return end
+    local radiusSq = radius * radius
+    local playerAddress = pawn:GetAddress()
+    local targetAddress = valid(target) and target:GetAddress() or nil
+    local seen, hits = {}, 0
+    for _, comp in ipairs(safe(FindAllOf, "HitreactComponent") or {}) do
+        local enemy = valid(comp) and safe(function() return comp:GetOuter() end)
+        if valid(enemy) then
+            local address = enemy:GetAddress()
+            if address ~= playerAddress and not seen[address] then
+                seen[address] = true
+                local position = safe(function() return enemy:K2_GetActorLocation() end)
+                if position then
+                    local dx, dy, dz = position.X - center.X, position.Y - center.Y, position.Z - center.Z
+                    if dx * dx + dy * dy + dz * dz <= radiusSq then
+                        local class = safe(function() return enemy:GetClass() end)
+                        local name = valid(class) and FNameText(safe(function() return class:GetFName() end)) or ""
+                        local attrs = readField(enemy, "AttributeSetBase")
+                        local hp = valid(attrs) and readNumber(attrs, "Health")
+                        if (address == targetAddress or name:find("^BP_Monster_"))
+                            and STABILITY.IsFiniteNumber(hp) and hp > 0 then
+                            local ok, layers = pcall(ApplyIgniteToEnemy, enemy, seconds)
+                            if not ok then logError("firebird impact ignite: " .. tostring(layers)) end
+                            if ok and layers and layers > 0 then hits = hits + 1 end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    LogKey("firebird impact ignite: %d targets in %.0f cm, %.1f s", hits, radius, seconds)
+end
+
+function STABILITY.ObserveNativeDamage(payload)
+    local whirlwind, firebird = STABILITY.whirlwindBurn, STABILITY.firebirdDamageProbe
+    if whirlwind and os.clock() - whirlwind.started > 8 then
+        STABILITY.whirlwindBurn, whirlwind = nil, nil
+    end
+    if not (whirlwind or firebird) or not valid(payload) then return end
+    local target = readField(payload, "TargetActor")
+    if not valid(target) then return end
+    local source = readField(payload, "DamageSource")
+    local bullet = valid(source) and readField(source, "Bullet") or nil
+    if not valid(bullet) then
+        local ok, resolved = pcall(function() return payload:GetDamageSourceActor() end)
+        bullet = ok and resolved or nil
+    end
+    if not valid(bullet) then return end
+    local ability = readField(bullet, "BulletSourceAbility")
+    if not valid(ability) then return end
+    local address = ability:GetAddress()
+    local data = readField(bullet, "BulletData")
+    if not valid(data) then return end
+    local bulletName = FNameText(data:GetFName())
+    local matchWhirlwind = whirlwind and valid(whirlwind.ability)
+        and address == whirlwind.ability:GetAddress()
+    local matchFirebird = firebird and valid(firebird.ability) and address == firebird.ability:GetAddress()
+    if not (matchWhirlwind or matchFirebird) then return end
+    local owner = safe(function() return payload:GetDamageSourceOwner() end)
+    local key = matchWhirlwind and whirlwind.key or firebird.key
+    if not valid(owner) or STABILITY.PlayerKey(owner) ~= key or not STABILITY.SamePlayer(key)
+        or owner:GetAddress() == target:GetAddress() then return end
+
+    local deltas = safe(function() return payload:GetTargetAttributesModification() end)
+    if not deltas then return end
+    local landed, hp = false, 0
+    local function collect(attribute, delta)
+        local name = FNameText(readField(Unwrap(attribute), "AttributeName"))
+        local change = tonumber(Unwrap(delta))
+        if change and change < 0 and (name == "Health" or name == "Shachi" or name == "Shield") then
+            landed = true
+            if name == "Health" then hp = hp - change end
+        end
+    end
+    if type(readField(deltas, "ForEach")) == "function" then deltas:ForEach(collect)
+    elseif type(deltas) == "table" then
+        for attribute, delta in pairs(deltas) do collect(attribute, delta) end
+    end
+    if not landed then return end
+    local targetAddress = target:GetAddress()
+    if matchWhirlwind and not whirlwind.reported[bulletName] then
+        whirlwind.reported[bulletName] = true
+        LogEvent("whirlwind native damage: %s HP delta=%.1f", FullName(data), -hp)
+    end
+    if matchWhirlwind and bulletName == STABILITY.tornadoBullets[2] and not whirlwind.targets[targetAddress] then
+        whirlwind.targets[targetAddress] = true
+        local _, queued = STABILITY.After(1, function()
+            if not STABILITY.SamePlayer(key) or not valid(target) then return end
+            local hpNow = HealthOf(target)
+            if not STABILITY.IsFiniteNumber(hpNow) or hpNow <= 0 then return end
+            local layers = ApplyIgniteToEnemy(target, Settings.TornadoImpactBurnSeconds)
+            LogKey("whirlwind impact ignite: %s, %s layers, %.1f s",
+                FullName(target), tostring(layers or 0), Settings.TornadoImpactBurnSeconds)
+        end)
+        if not queued then whirlwind.targets[targetAddress] = nil end
+    elseif matchFirebird and firebird.remaining > 0 then
+        local payloadAddress = payload:GetAddress()
+        if firebird.payloads[payloadAddress] then return end
+        firebird.payloads[payloadAddress] = true
+        firebird.remaining = firebird.remaining - 1
+        local dataName = FullName(data)
+        if not firebird.coefficients[dataName] then
+            local coefficients = {}
+            local ok = pcall(STABILITY.eachBulletDamage, data, function(name, value)
+                local coefficient = tonumber(Unwrap(value))
+                if coefficient then coefficients[#coefficients + 1] = string.format("%s=%.3f", name, coefficient) end
+            end)
+            firebird.coefficients[dataName] = ok and #coefficients > 0 and table.concat(coefficients, ", ") or "unavailable"
+            LogEvent("firebird damage probe: %s | native coefficients %s", dataName, firebird.coefficients[dataName])
+        end
+        LogKey("firebird damage probe: %s +%.3f s | %s | HP delta=%.1f | %s",
+            firebird.timeline or "timeline pending", os.clock() - firebird.started, dataName, -hp, FullName(target))
+    end
+end
+
+function STABILITY.InstallDamageObservers()
+    local payloadClass = safe(StaticFindObject, "/Script/SGameAttributes.DamageTakenPayload")
+    if not valid(payloadClass) then return end
+    local function observe(payload)
+        if STABILITY.readingDamage or not (STABILITY.whirlwindBurn or STABILITY.firebirdDamageProbe) then return end
+        STABILITY.readingDamage = true
+        local ok, why = pcall(STABILITY.ObserveNativeDamage, payload)
+        STABILITY.readingDamage = false
+        if not ok then logError("damage probe: " .. tostring(why)) end
+    end
+    local function onEvent(_, _, tag, data)
+        if not (STABILITY.whirlwindBurn or STABILITY.firebirdDamageProbe) then return end
+        if FNameText(readField(Unwrap(tag), "TagName")) ~= "GameplayEvent.Damage.Taken" then return end
+        local payload = readField(Unwrap(data), "OptionalObject")
+        if valid(payload) and safe(function() return payload:IsA(payloadClass) end) then observe(payload) end
+    end
+    local pbz = STABILITY.TryRegisterHook(
+        "/Script/ProjectPBZ.PBZAbilityBlueprintLibrary:SendGameplayEventToActorWithReturn", onEvent)
+    local gas = STABILITY.TryRegisterHook(
+        "/Script/GameplayAbilities.AbilitySystemBlueprintLibrary:SendGameplayEventToActor", onEvent)
+    local native = pcall(RegisterHook, "/Script/SGameAttributes.DamageTakenPayload:GetTargetActor",
+        function() end, function(owner) observe(Unwrap(owner)) end)
+    LogKey("damage observers: PBZ=%s GAS=%s native=%s", tostring(pbz), tostring(gas), tostring(native))
+end
+
+function STABILITY.StartFirebirdDamageProbe(ability, pawn, key)
+    local probe = { ability = ability, key = key, started = os.clock(), remaining = 12,
+        payloads = {}, coefficients = {} }
+    STABILITY.firebirdDamageProbe = probe
+    local component = readField(pawn, "Character Weapons Component")
+    if valid(component) then
+        local slots = {}
+        local ok = pcall(function()
+            component.RuntimeWeaponData:ForEach(function(_, slot)
+                Unwrap(slot).Weapons:ForEach(function(_, weapon)
+                    local config = Unwrap(weapon).WeaponConfig
+                    if valid(config) and #slots < 8 then slots[#slots + 1] = FNameText(config:GetFName()) end
+                end)
+            end)
+        end)
+        local attrs = readField(pawn, "AttributeSetBase")
+        local attack = valid(attrs) and readNumber(attrs, "Attack") or nil
+        local sourceOK, source = pcall(function() return ability:GetCurrentSourceObject() end)
+        LogEvent("firebird damage probe: weapon slots=%s | player Attack=%s | ability source=%s",
+            ok and #slots > 0 and table.concat(slots, ", ") or "unavailable", tostring(attack),
+            sourceOK and valid(source) and FullName(source) or "unavailable")
+    end
+    return probe
+end
 
 -- Moves the tornado component toward the nearest enemy for its 2 s lifetime. The damage scan already
 -- follows the component's world position, so the damage zone travels with it. The component moves
@@ -3135,12 +3348,18 @@ function PlayWwiseEvent(path, actor)
         LogKey("wwise play: AkGameplayStatics unavailable")
         return
     end
-    local ok5, err5 = pcall(function() st:PostEvent(ev, actor, 0, nil, 0) end)
+    local ok5, result = pcall(function() return st:PostEvent(ev, actor, 0, nil, 0) end)
     if ok5 then
+        local id = tonumber(result)
+        if id == 0 then
+            LogKey("wwise play: invalid playing ID for %s", path)
+            return false, id
+        end
         LogEvent("wwise play: posted (5-arg)")
-        return
+        return true, id
     end
-    LogKey("wwise play: 5-arg failed err=%s", tostring(err5))
+    LogKey("wwise play: 5-arg failed err=%s", tostring(result))
+    return false
 end
 
 -- The execution finisher's fire tornado (HeiShang long-blade VFX). Spawned the moment a switch GP
@@ -3224,6 +3443,8 @@ local function TuneClashWindow(context)
     if not valid(ability) then return end
     local className = safe(AbilityClassName, ability)
     if className == SWITCH_BLOCK.ability then
+        if STABILITY.owlSweepCasting then return end
+        local started = os.clock()
         -- The equipped tag may arrive after this event. Wake the sampler for the first switch.
         STABILITY.chirenSwitchAt = os.clock()
         STABILITY.chirenSampleAt = nil
@@ -3231,6 +3452,7 @@ local function TuneClashWindow(context)
         TuneSwitchAttack(ability)
         SWITCH_DEFLECT.inject(ability)
         KeepBack()
+        LogEvent("switch attack setup: %.1f ms", (os.clock() - started) * 1000)
         return
     end
     if Settings.ClashWindowFrames <= 0 or className ~= CLASH_COUNTER_CLASS then return end
@@ -3361,11 +3583,14 @@ function STABILITY.ObservePlayer()
         invulnHandle, STABILITY.invulnOwner = nil, nil
         breakMeter = {}
         TORNADO.combo, TORNADO.followup = 0, nil
+        STABILITY.whirlwindBurn, STABILITY.firebirdDamageProbe = nil, nil
         STABILITY.deflectSource = nil
+        if STABILITY.owlClash then STABILITY.owlClash.clear() end
         SWITCH_KEEP.snap, SWITCH_KEEP.frozen = nil, nil
         SWITCH_KEEP.lastTier, SWITCH_KEEP.backAt, SWITCH_KEEP.lastTickAt = nil, 0, 0
         STABILITY.chirenSampleAt, STABILITY.chirenSwitchAt = nil, nil
         STABILITY.nextHeavySweepAt, STABILITY.chirenAssetLookupAt = nil, nil
+        STABILITY.switchWarmupAt, STABILITY.switchWarmed = os.clock() + 6, nil
         LogKey("player changed; transient state cleared")
     end
     return pawn
@@ -3409,25 +3634,121 @@ local function SampleSafe()
     STABILITY.chirenSampleAt = (equipped or justSwitched) and now or now + 1.0
     if Settings.SwitchKeepStacks then STABILITY.RunBounded("switch keep", KeepTick, pawn, asc, equipped) end
     if STABILITY.tornadoHud then STABILITY.RunBounded("tornado HUD", STABILITY.tornadoHud.tick, asc, equipped) end
-    -- The stowed-state gate stays free of lookups: the asset probe alone measured 25-30 ms per
-    -- call, i.e. the whole periodic hitch. Discovery runs off the equip tag or a switch wake only.
-    if not STABILITY.heavyDiscoveryComplete and (equipped == true or now >= (STABILITY.nextHeavySweepAt or 0)) then
-        local gateAt = os.clock()
+    -- Warm the already loaded classes by path. Only use the expensive instance lookup while active.
+    if now >= (STABILITY.switchWarmupAt or now) and not STABILITY.switchWarmed then
+        STABILITY.switchWarmupAt = now + 15
+        if equipped == true or ChiRenInWeaponSlots(pawn) == true then
+            STABILITY.switchWarmed = true
+            if Settings.SwitchDeflectInject then
+                local started = os.clock()
+                local frameClass = ResolveObject(SWITCH_DEFLECT.path)
+                LogEvent("switch deflect warmup: loaded=%s %.1f ms", tostring(valid(frameClass)),
+                    (os.clock() - started) * 1000)
+            end
+        end
+    end
+    if not STABILITY.heavyDiscoveryComplete and now >= (STABILITY.nextHeavySweepAt or 0) then
         local ready = equipped == true or justSwitched
-        STABILITY.nextHeavySweepAt = now + (ready and 3.0 or 30.0)
-        local gateMs = (os.clock() - gateAt) * 1000
-        if gateMs >= 0.5 then LogKey("heavy discovery gate: %.1f ms", gateMs) end
+        STABILITY.nextHeavySweepAt = now + (ready and 3.0 or 5.0)
         local resumed = ready and STABILITY.heavyDiscoveryEnabled ~= true
         if ready ~= STABILITY.heavyDiscoveryEnabled then
             STABILITY.heavyDiscoveryEnabled = ready
             LogKey("heavy discovery: %s", ready and "active" or "waiting for ChiRen")
         end
-        if ready then STABILITY.RunBounded("heavy discovery", STABILITY.DiscoverHeavySkills, resumed) end
+        local started = os.clock()
+        STABILITY.RunBounded("heavy discovery", STABILITY.DiscoverHeavySkills, resumed, ready)
+        local ms = (os.clock() - started) * 1000
+        if ms >= 1 then LogEvent("heavy discovery: %.1f ms, equipped=%s", ms, tostring(equipped)) end
     end
     return false
 end
 
 log(VERSION .. " loaded")
+
+do
+    local ok, err = pcall(function()
+        local owlInvulnTag = {
+            TagName = FName("CharacterState.Stand.Invulnerable", EFindName.FNAME_Add),
+        }
+        local api = {
+            player = GetPlayerPawn, valid = valid, resolve = ResolveObject, read = readField,
+            after = STABILITY.After, log = log, trace = LogEvent, unwrap = Unwrap, playSound = PlayWwiseEvent,
+            playerKey = STABILITY.PlayerKey, samePlayer = STABILITY.SamePlayer,
+            equipped = function(pawn)
+                return ChiRenEquipped(readField(pawn, "AbilitySystemComponent")) == true
+            end,
+            refillTornado = function() return TORNADO.topTier(true) end,
+            protect = function(pawn, seconds)
+                local asc = readField(pawn, "AbilitySystemComponent")
+                local ge = ResolveInvulnGe()
+                if not valid(asc) or not valid(ge) or seconds <= 0 then return end
+                local function countProtection()
+                    return safe(function() return asc:GetGameplayTagCount(owlInvulnTag) end)
+                end
+                local before = countProtection()
+                if type(before) ~= "number" then return end
+                local owner = STABILITY.invulnOwner
+                if before > 0 and owner and owner.key == STABILITY.PlayerKey(pawn)
+                    and owner.endsAt - os.clock() >= seconds then
+                    return function() end, countProtection
+                end
+                local handle = ApplyTimedGe(asc, ge, seconds)
+                if handle == nil then return end
+                if invulnHandle ~= nil and HandleText(handle) == HandleText(invulnHandle) then
+                    return
+                end
+                local function release()
+                    if handle == nil then return end
+                    local active = handle
+                    handle = nil
+                    if valid(asc) then
+                        safe(function() asc:RemoveActiveGameplayEffect(active, 1) end)
+                    end
+                end
+                local count = countProtection()
+                if type(count) ~= "number" or count <= before then
+                    log("owl clash: invulnerability tag count %s -> %s", tostring(before), tostring(count))
+                    release()
+                    return
+                end
+                local _, scheduled = STABILITY.After(math.ceil(seconds * 1000), release)
+                if not scheduled then release(); return end
+                return release, countProtection
+            end,
+            sweep = function(pawn)
+                local class = StaticFindObject(
+                    "/PBZCombatAsset/ActorData/Players/Hun/Abilities/LongBlade/ChiRen/GA_Hun_ChiRen_SWT.GA_Hun_ChiRen_SWT_C")
+                if not valid(class) and type(FindFirstOf) == "function" then
+                    local instance = safe(FindFirstOf, "GA_Hun_ChiRen_SWT_C")
+                    if valid(instance) then class = safe(function() return instance:GetClass() end) end
+                end
+                local asc = readField(pawn, "AbilitySystemComponent")
+                if not valid(class) or not valid(asc) then return false, "class or ASC unavailable" end
+                STABILITY.owlSweepCasting = true
+                local started = safe(function() return asc:TryActivateAbilityByClass(class, false) end)
+                STABILITY.owlSweepCasting = nil
+                return started == true, "activation declined"
+            end,
+            flameColorEnabled = Settings.OwlFlameColorEnabled,
+            igniteAtOwlImpact = Settings.OwlImpactBurnSeconds > 0 and IgniteAtOwlImpact or nil,
+            startFirebirdDamageProbe = Settings.LogEvents and STABILITY.StartFirebirdDamageProbe or nil,
+            endFirebirdDamageProbe = function(probe)
+                if STABILITY.firebirdDamageProbe == probe then STABILITY.firebirdDamageProbe = nil end
+            end,
+            owlLTEnabled = Settings.OwlLTEnabled,
+            owlLTDistance = Settings.OwlLTDistance,
+            owlLTFlightSeconds = Settings.OwlLTFlightSeconds,
+        }
+        STABILITY.owlLT = require("chiren_owl_vfx_trial")(api)
+        if Settings.OwlFirebirdEnabled and (Settings.OwlClashFollowupEnabled or Settings.OwlClashBreakEnabled) then
+            local castCrow, crowActive = require("chiren_owl_native")(api)
+            STABILITY.owlClash = require("chiren_owl_clash_followup")(api, castCrow, crowActive, {
+                windowSeconds = Settings.OwlFirebirdHeavyWindowSeconds,
+            })
+        end
+    end)
+    if not ok then logError("firebird setup: " .. tostring(err)) end
+end
 
 if Settings.HighlightTornadoReady then
     local ok, hud = pcall(function()
@@ -3453,7 +3774,7 @@ if Settings.HighlightTornadoReady then
     end
 end
 
-if Settings.EnemyBurnVisual then
+do
     local ok, factory = pcall(require, "chiren_burn_visual")
     if ok and type(factory) == "function" then
         local initialized, module = pcall(factory, {
@@ -3465,6 +3786,8 @@ if Settings.EnemyBurnVisual then
         else logError("burn visual unavailable: " .. tostring(module)) end
     else logError("burn visual module missing; damage unchanged") end
 end
+
+if Settings.TornadoImpactBurnSeconds > 0 or Settings.LogEvents then STABILITY.InstallDamageObservers() end
 
 function STABILITY.StartLoop(delay, callback)
     local queued = false

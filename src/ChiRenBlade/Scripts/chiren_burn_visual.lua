@@ -1,4 +1,5 @@
--- Native adapter for the owned enemy body-fire lifecycle. No native pool components are modified.
+-- Native adapter for privately owned enemy burn components.
+
 return function(api)
     local initialized, compatible, asset, class, lib = false, false, nil, nil, nil
     local queryNotes = 0
@@ -42,14 +43,13 @@ return function(api)
             end
         end
         class = quiet(StaticFindObject, "/Script/Niagara.NiagaraComponent")
-        lib = quiet(StaticFindObject, "/Script/GameplayAbilities.Default__AbilitySystemBlueprintLibrary")
-        compatible = api.valid(class) and api.valid(lib)
+        compatible = api.valid(class)
         return compatible
     end
-    local function create(enemy)
+    local function create(actor)
         local component
         local ok, err = pcall(function()
-            local mesh = api.readField(enemy, "Mesh")
+            local mesh = api.readField(actor, "Mesh")
             if not api.valid(mesh) then error("target mesh unavailable") end
             if not api.valid(asset) then
                 local path = "/PBZVFXPack/VFX/BattleFX/Common/NS_Debuff_001_Burning.NS_Debuff_001_Burning"
@@ -58,13 +58,13 @@ return function(api)
             end
             if not api.valid(asset) or not api.valid(class) then error("burning system/class unavailable") end
             local t = {Rotation={X=0,Y=0,Z=0,W=1},Translation={X=0,Y=0,Z=0},Scale3D={X=1,Y=1,Z=1}}
-            component = enemy:AddComponentByClass(class, true, t, true)
+            component = actor:AddComponentByClass(class, true, t, true)
             if not api.valid(component) then error("private component creation failed") end
             component:SetAutoActivate(false)
             if api.readField(component,"bAutoActivate") ~= false or api.valid(api.readField(component,"Asset")) then
                 error("unexpected activation/asset before setup")
             end
-            enemy:FinishAddComponent(component, true, t)
+            actor:FinishAddComponent(component, true, t)
             if component:IsActive() ~= false then error("active before setup") end
             local attached = component:K2_AttachToComponent(mesh, FName("pelvis", EFindName.FNAME_Add), 2,2,2,false)
             local parent = component:GetAttachParent()
@@ -76,6 +76,25 @@ return function(api)
         end)
         -- Preserve partial allocation for the lifecycle manager's failure cleanup.
         return component, not ok and tostring(err) or nil
+    end
+    local function activate(component)
+        component:SetActive(true, false)
+        return component:IsActive() == true
+    end
+    local function destroy(actor, component)
+        if not api.valid(component) then return true end
+        if not api.valid(actor) then return false end
+        -- A stop request may drain asynchronously. Destroy the owned component immediately.
+        quiet(function() component:SetActive(false, false) end)
+        component:K2_DestroyComponent(actor)
+        return true
+    end
+    local function initEnemyVisual()
+        if not init() then return false end
+        if not api.valid(lib) then
+            lib = quiet(StaticFindObject, "/Script/GameplayAbilities.Default__AbilitySystemBlueprintLibrary")
+        end
+        return api.valid(lib)
     end
     local manager = require("chiren_burn_lifecycle")({
         key = function(enemy)
@@ -94,24 +113,14 @@ return function(api)
             return left
         end,
         create = create,
-        activate = function(component)
-            component:SetActive(true, false)
-            return component:IsActive() == true
-        end,
+        activate = activate,
         alive = function(enemy, component)
             if not api.valid(enemy) or not api.valid(component) then return false end
             local attrs = api.readField(enemy, "AttributeSetBase")
             local hp = api.valid(attrs) and api.readNumber(attrs, "Health") or nil
             return api.finite(hp) and hp > 0
         end,
-        destroy = function(enemy, component)
-            if not api.valid(component) then return true end
-            if not api.valid(enemy) then return false end
-            -- A stop request may drain asynchronously; cleanup must not depend on IsActive becoming false.
-            quiet(function() component:SetActive(false, false) end)
-            component:K2_DestroyComponent(enemy)
-            return true
-        end,
+        destroy = destroy,
     })
     return {
         reset = function()
@@ -122,12 +131,12 @@ return function(api)
             if not api.valid(enemy) then return false end
             local value = returnedHandle ~= nil and quiet(function() return returnedHandle.Handle end) or nil
             if api.finite(value) and value >= 0 and value % 1 == 0 then
-                if not init() then return false end
+                if not initEnemyVisual() then return false end
                 -- Copy the integer rather than retaining a transient UE4SS struct view.
                 return manager.apply(enemy, {Handle=value})
             end
             if not api.finite(fallbackSeconds) or fallbackSeconds <= 0 or fallbackSeconds > 60 then return false end
-            if not init() then return false end
+            if not initEnemyVisual() then return false end
             api.trace("burn visual: no GE handle; using fixed %.2fs fallback", fallbackSeconds)
             return manager.applyTimed(enemy, fallbackSeconds)
         end,

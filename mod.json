@@ -8,15 +8,16 @@
     "Gemini (Argon, support)",
     "Kimi (K3.1 Pro, support)",
     "GPT-6.1-Sol (stability candidate, support)",
+    "GPT-6.2-Sol (v1.5 firebird and visuals, main)",
     "Gemini Hydrogen (stability candidate, support)"
   ],
-  "version": "1.1.2",
-  "description": "After a successful clash with the ChiRen blade, the next heavy attacks cost no Shachi, the blade burns, and the player gets a short invulnerability. The ChiRen whirlwind (风回云卷) deals damage equal to the clash streak (1-6x by default, up to six stored clashes) and starts or extends the fire; three clashes also interrupt the target with the game's native Break hit reaction. The ChiRen weapon-switch attack gains a native parry window at startup; a successful switch-parry grants the same rewards and blade stacks survive the swap. Independently, every heavy attack costs half the usual Shachi. Blocks do not grant these rewards; fire is reapplied if a hit clears it.",
+  "version": "1.5",
+  "description": "After a successful clash with the ChiRen blade, the next heavy attacks cost no Shachi, the blade burns, and the player gets a short invulnerability. The ChiRen whirlwind (风回云卷) deals damage equal to the clash streak (1-6x by default) and starts or extends the fire; three clashes interrupt the target with the game's native Break hit reaction. Blue/black-light clashes and confirmed Break interrupts open a firebird follow-up window: press heavy again to drive the native JueYing firebird into the target, and 0.15 s after the dive an AoE fire whirlwind burns nearby enemies. A successful weapon-switch parry grants the same clash rewards plus a homing \"Merciful\" fire tornado that caps enemies at 1 HP; blade stacks survive the swap. Independently, every heavy attack costs half the usual Shachi. V1.5 adds the firebird system with a reworked transformation look (native black fog suppressed, trail material replaced, extra player fire disabled); enemy burn damage and body-fire are unchanged.",
   "kind": "ue4ss",
   "game": "phantombladezero",
   "gameFolder": "PBZ",
   "win64Path": "platform\\steam",
-  "gameVersion": "Steam build 26367565",
+  "gameVersion": "Steam build 26936481 (patch CL-304629)",
   "engine": "UE5_7",
-  "ue4ss": "v3.0.1-1195-g1ceefac8"
+  "ue4ss": "Vercadi 1.0.4+"
 }
